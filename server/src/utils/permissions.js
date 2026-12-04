@@ -1,7 +1,8 @@
 /**
- * Resolves a user's role on a document.
+ * Resolves a user's document-scoped role on a specific document.
  * Supports both populated and unpopulated owner/collaborator user references.
- * @returns {'owner' | 'editor' | 'viewer' | null}
+ * Document creators (owner) and co-admins resolve to 'admin'.
+ * @returns {'admin' | 'editor' | 'viewer' | null}
  */
 export function getDocumentRole(doc, userId) {
   if (!doc || !userId) return null;
@@ -9,7 +10,7 @@ export function getDocumentRole(doc, userId) {
   const ownerId = doc.owner?._id ? doc.owner._id.toString() : doc.owner?.toString();
 
   if (ownerId === uid) {
-    return 'owner';
+    return 'admin';
   }
 
   const collab = doc.collaborators?.find((entry) => {
@@ -17,17 +18,22 @@ export function getDocumentRole(doc, userId) {
     return collabId === uid;
   });
 
-  return collab ? collab.role : null;
+  if (!collab) return null;
+  return collab.role === 'owner' ? 'admin' : collab.role;
 }
 
-export function canView(role) {
-  return role === 'owner' || role === 'editor' || role === 'viewer';
-}
-
-export function canEdit(role) {
-  return role === 'owner' || role === 'editor';
+export function isAdmin(role) {
+  return role === 'admin' || role === 'owner';
 }
 
 export function isOwner(role) {
-  return role === 'owner';
+  return isAdmin(role);
+}
+
+export function canEdit(role) {
+  return isAdmin(role) || role === 'editor';
+}
+
+export function canView(role) {
+  return canEdit(role) || role === 'viewer';
 }

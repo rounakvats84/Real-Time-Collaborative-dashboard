@@ -30,11 +30,11 @@ const updateDocSchema = z.object({
 
 const shareDocSchema = z.object({
   email: z.string().trim().email('Valid collaborator email is required'),
-  role: z.enum(['editor', 'viewer']),
+  role: z.enum(['admin', 'editor', 'viewer']),
 });
 
 const updateRoleSchema = z.object({
-  role: z.enum(['editor', 'viewer']),
+  role: z.enum(['admin', 'editor', 'viewer']),
 });
 
 const inviteLinkSchema = z.object({

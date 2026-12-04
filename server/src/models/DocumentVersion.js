@@ -20,7 +20,7 @@ const documentVersionSchema = new mongoose.Schema({
   },
   type: {
     type: String,
-    enum: ['auto', 'checkpoint', 'rollback'],
+    enum: ['auto', 'checkpoint', 'rollback', 'compaction'],
     default: 'auto',
   },
   title: {
@@ -30,6 +30,16 @@ const documentVersionSchema = new mongoose.Schema({
   content: {
     type: String,
     default: '',
+  },
+  snapshot: {
+    type: Buffer,
+    default: null,
+    select: false,
+  },
+  docEpoch: {
+    type: Number,
+    default: 1,
+    min: 1,
   },
   createdBy: {
     type: mongoose.Schema.Types.ObjectId,

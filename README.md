@@ -11,11 +11,12 @@ A full-stack, production-ready real-time collaborative Markdown document editor 
    - Document-level permissions: **Owner**, **Editor** (can edit, rename, checkpoint, and roll back), and **Viewer** (read-only).
    - **Email sharing** with live permission updates/removal, plus **shareable invite links** (enable/disable, viewer/editor role selection, cryptographic token regeneration).
 
-2. **Real-Time Collaborative Editing & Presence**
-   - Instant document & title synchronization across connected collaborators using **Socket.io** rooms (`doc:<id>`).
-   - Debounced MongoDB persistence (`1.5s`) with automatic flush on room empty or graceful server shutdown.
+2. **Real-Time Collaborative Editing & CRDT Conflict Resolution**
+   - Deterministic conflict resolution powered by **Yjs CRDT** (`Y.Doc` / `Y.Text`) synced via binary update vectors over **Socket.io** rooms (`doc:<id>`).
+   - Optimistic 0ms local editing with offline edit buffering and automatic state-vector resynchronization upon reconnect.
+   - Binary CRDT state (`crdtState`) + plain Markdown `content` persisted to MongoDB on a 1.5s debounced interval, on last-client disconnect, and on graceful server shutdown.
    - Live collaborator presence avatars (with role, line/column, and typing status), colored remote cursor carets inside the editor, and active typing indicators (`Alice is typing...`).
-   - Local cursor preservation when remote edits arrive.
+   - CRDT relative-position cursor preservation when remote updates arrive.
 
 3. **Rich Markdown Editor & Export**
    - Switchable **Edit**, **Split**, and **Preview** modes.
@@ -147,6 +148,9 @@ npm run build
 # Run both server syntax check and frontend production build
 npm run check
 
+# Run automated multi-client Yjs CRDT concurrency & persistence test
+npm run test:crdt
+
 # Start production backend server
 npm start
 ```
@@ -171,5 +175,5 @@ npm start
 - `POST /api/documents/:id/versions/:versionId/rollback` — Restore version snapshot
 
 ### Socket.io Events
-- **Client → Server:** `doc:join`, `doc:leave`, `doc:edit`, `doc:title`, `cursor:move`, `typing:start`, `typing:stop`
-- **Server → Client:** `doc:joined`, `doc:update`, `doc:title-updated`, `presence:update`, `cursor:updated`, `typing:updated`, `doc:rolled-back`, `doc:permission-updated`, `doc:access-revoked`, `doc:deleted`, `doc:error`
+- **Client → Server:** `doc:join` (with `stateVector`), `doc:leave`, `doc:yjs-update` (binary CRDT delta), `doc:title`, `cursor:move`, `typing:start`, `typing:stop`
+- **Server → Client:** `doc:joined` (with `yjsUpdate` & `serverStateVector`), `doc:yjs-update`, `doc:title-updated`, `presence:update`, `cursor:updated`, `typing:updated`, `doc:rolled-back`, `doc:permission-updated`, `doc:access-revoked`, `doc:deleted`, `doc:error`

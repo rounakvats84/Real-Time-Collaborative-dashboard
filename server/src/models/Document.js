@@ -9,7 +9,7 @@ const collaboratorSchema = new mongoose.Schema(
     },
     role: {
       type: String,
-      enum: ['editor', 'viewer'],
+      enum: ['admin', 'editor', 'viewer'],
       required: true,
     },
     addedAt: {
@@ -51,6 +51,26 @@ const documentSchema = new mongoose.Schema(
     content: {
       type: String,
       default: '',
+    },
+    crdtState: {
+      type: Buffer,
+      default: null,
+      select: false,
+    },
+    latestSnapshot: {
+      type: Buffer,
+      default: null,
+      select: false,
+    },
+    docEpoch: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
+    pendingUpdateCount: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
     owner: {
       type: mongoose.Schema.Types.ObjectId,

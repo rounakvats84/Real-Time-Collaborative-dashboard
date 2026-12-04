@@ -4,6 +4,7 @@ import User from '../models/User.js';
 import Document from '../models/Document.js';
 import DocumentVersion from '../models/DocumentVersion.js';
 import { pickUserColor } from '../utils/colors.js';
+import { createInitialCrdtState } from '../utils/yjsHelpers.js';
 
 const INITIAL_DOC_V1 = `# Welcome to CollabMD
 
@@ -82,9 +83,13 @@ export async function seedDatabase() {
 
   let welcomeDoc = null;
   if (docCount === 0) {
+    const initialSnapshot = createInitialCrdtState(INITIAL_DOC_V2);
     welcomeDoc = await Document.create({
       title: 'Welcome to CollabMD (Cloud Seed)',
       content: INITIAL_DOC_V2,
+      crdtState: initialSnapshot,
+      latestSnapshot: initialSnapshot,
+      docEpoch: 1,
       owner: alice._id,
       collaborators: [{ user: bob._id, role: 'editor' }],
       inviteLink: {
@@ -109,6 +114,8 @@ export async function seedDatabase() {
         type: 'checkpoint',
         title: welcomeDoc.title,
         content: INITIAL_DOC_V1,
+        snapshot: createInitialCrdtState(INITIAL_DOC_V1),
+        docEpoch: 1,
         createdBy: alice._id,
         createdAt: earlier,
       },
@@ -119,6 +126,8 @@ export async function seedDatabase() {
         type: 'checkpoint',
         title: welcomeDoc.title,
         content: INITIAL_DOC_V2,
+        snapshot: createInitialCrdtState(INITIAL_DOC_V2),
+        docEpoch: 1,
         createdBy: bob._id,
         createdAt: new Date(),
       },

@@ -5,8 +5,10 @@ import mongoose from 'mongoose';
 import { connectDB } from './config/db.js';
 import { seedDatabase } from './config/seed.js';
 import app from './app.js';
-import { registerSocketHandlers } from './socket/socketHandler.js';
+import { registerSocketHandlers } from './sockets/socketHandler.js';
 import collaborationStore from './services/collaborationStore.js';
+import redisBus from './services/redisBus.js';
+import metricsService from './services/metricsService.js';
 
 async function startServer() {
   validateEnv();
@@ -20,20 +22,39 @@ async function startServer() {
       origin: env.clientUrl.split(',').map((o) => o.trim()),
       credentials: true,
     },
+    maxHttpBufferSize: 5 * 1024 * 1024,
   });
 
   app.set('io', io);
-  registerSocketHandlers(io);
+  app.set('collaborationStore', collaborationStore);
+  app.set('redisBus', redisBus);
+  app.set('metricsService', metricsService);
+
+  const { handleControlEvent } = registerSocketHandlers(io, {
+    store: collaborationStore,
+    bus: redisBus,
+    metrics: metricsService,
+  });
+
+  await redisBus.connect(io, {
+    onCrdtUpdate: ({ docId, update, userId }) => {
+      collaborationStore.applyRemoteInstanceUpdate(docId, update, userId);
+    },
+    onControl: handleControlEvent,
+  });
 
   server.listen(env.port, () => {
-    console.log(`CollabMD server listening on http://localhost:${env.port}`);
+    console.log(
+      `CollabMD server [${env.instanceId}] listening on http://localhost:${env.port}`
+    );
   });
 
   const shutdown = async (signal) => {
     console.log(`\nReceived ${signal}. Flushing active documents and shutting down...`);
     try {
       await collaborationStore.flushAll();
-      io.close();
+      await new Promise((resolve) => io.close(() => resolve()));
+      await redisBus.close();
       server.close(async () => {
         await mongoose.connection.close();
         process.exit(0);

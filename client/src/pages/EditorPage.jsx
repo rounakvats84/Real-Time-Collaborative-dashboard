@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import * as Y from 'yjs';
+import { IndexeddbPersistence, clearDocument } from 'y-indexeddb';
 import {
   ArrowLeft,
   BookmarkPlus,
+  Check,
   CheckCircle2,
   Columns,
   Download,
@@ -10,15 +13,24 @@ import {
   Eye,
   History,
   Loader2,
+  Lock,
+  Pencil,
   Share2,
+  ShieldAlert,
+  Trash2,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAuth } from '../context/AuthContext';
 import { documentsApi, getErrorMessage, versionsApi } from '../services/api';
 import { createSocketClient } from '../services/socket';
-import { adjustSelection } from '../utils/cursorSync';
+import {
+  applyTextDiffToYText,
+  isNonEmptyUpdate,
+  toUint8Array,
+} from '../utils/yjsSync';
 import {
   exportAsHtml,
   exportAsMarkdown,
@@ -34,6 +46,32 @@ import MarkdownToolbar from '../components/MarkdownToolbar';
 import ShareModal from '../components/ShareModal';
 import VersionHistoryModal from '../components/VersionHistoryModal';
 
+const AWARENESS_THROTTLE_MS = 60;
+const IDB_SYNC_TIMEOUT_MS = 1500;
+
+function isAdminRole(role) {
+  return role === 'admin' || role === 'owner';
+}
+
+function canEditRole(role) {
+  return isAdminRole(role) || role === 'editor';
+}
+
+function getIdbName(docId) {
+  return `collabmd-doc-${docId}`;
+}
+
+function getEpochStorageKey(docId) {
+  return `collabmd_epoch_${docId}`;
+}
+
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(resolve, ms)),
+  ]);
+}
+
 export default function EditorPage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -46,8 +84,15 @@ export default function EditorPage() {
   const [versionNumber, setVersionNumber] = useState(1);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [accessRevoked, setAccessRevoked] = useState({ revoked: false, reason: '' });
+
+  // Explicit Admin-only Rename state
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [savingRename, setSavingRename] = useState(false);
 
   const [connected, setConnected] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('connecting'); // 'connecting' | 'synced' | 'syncing' | 'offline'
   const [socketId, setSocketId] = useState(null);
   const [saveState, setSaveState] = useState('saved'); // 'saved' | 'saving'
   const [activeUsers, setActiveUsers] = useState([]);
@@ -60,6 +105,15 @@ export default function EditorPage() {
   const [showExportMenu, setShowExportMenu] = useState(false);
 
   const socketRef = useRef(null);
+  const ydocRef = useRef(null);
+  const yTextRef = useRef(null);
+  const hasHydratedRef = useRef(false);
+  const latestCursorRef = useRef({ line: 1, column: 1, offset: 0 });
+  const latestSelectionRef = useRef(null);
+  const lastAwarenessSentRef = useRef(0);
+  const awarenessTimerRef = useRef(null);
+  const roleRef = useRef(role);
+
   const textareaRef = useRef(null);
   const previewRef = useRef(null);
   const contentRef = useRef(content);
@@ -71,27 +125,43 @@ export default function EditorPage() {
     contentRef.current = content;
   }, [content]);
 
-  const canEdit = role === 'owner' || role === 'editor';
+  useEffect(() => {
+    roleRef.current = role;
+  }, [role]);
 
-  // Fetch initial document metadata
+  const isAdmin = isAdminRole(role);
+  const canEdit = canEditRole(role);
+
+  // Fetch initial document metadata (never clobber already-hydrated Y.Doc content)
   useEffect(() => {
     let cancelled = false;
 
     async function loadDocument() {
       setLoading(true);
       setLoadError('');
+      setAccessRevoked({ revoked: false, reason: '' });
+      setIsRenaming(false);
       try {
         const data = await documentsApi.get(id);
         if (cancelled) return;
         const doc = data.document;
         setDocumentData(doc);
         setTitle(doc.title || 'Untitled Document');
-        setContent(doc.content || '');
+        if (!hasHydratedRef.current) {
+          setContent(doc.content || '');
+        }
         setRole(doc.role || 'viewer');
         setVersionNumber(doc.currentVersionNumber || 1);
       } catch (err) {
         if (!cancelled) {
-          setLoadError(getErrorMessage(err, 'Unable to load this document.'));
+          if (err?.response?.status === 403) {
+            setAccessRevoked({
+              revoked: true,
+              reason: getErrorMessage(err, 'You do not have access to this document.'),
+            });
+          } else {
+            setLoadError(getErrorMessage(err, 'Unable to load this document.'));
+          }
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -104,128 +174,523 @@ export default function EditorPage() {
     };
   }, [id]);
 
-  // Connect Socket.io room
+  // Connect Yjs Doc + y-indexeddb + Socket.io room
+  // IMPORTANT: All Y.Doc / IndexeddbPersistence instances are scoped to THIS effect run
+  // so React 18 StrictMode double-mount cleanup can NEVER destroy the active mount's Y.Doc!
   useEffect(() => {
-    if (!token || !id || loadError) return undefined;
+    if (!token || !id || loadError || accessRevoked.revoked) return undefined;
+
+    let disposed = false;
+    let localYDoc = null;
+    let localYText = null;
+    let localPersistence = null;
+
+    hasHydratedRef.current = false;
+    setSyncStatus('connecting');
 
     const socket = createSocketClient(token);
     socketRef.current = socket;
 
+    const captureRelativeSelection = () => {
+      const el = textareaRef.current;
+      if (!el || !localYText || document.activeElement !== el) return null;
+      return {
+        start: Y.createRelativePositionFromTypeIndex(localYText, el.selectionStart),
+        end: Y.createRelativePositionFromTypeIndex(localYText, el.selectionEnd),
+      };
+    };
+
+    const restoreRelativeSelection = (relSel) => {
+      const el = textareaRef.current;
+      if (!relSel || !el || !localYDoc) return;
+      const targetDoc = localYDoc;
+      requestAnimationFrame(() => {
+        if (disposed || localYDoc !== targetDoc) return;
+        const absStart = Y.createAbsolutePositionFromRelativePosition(relSel.start, targetDoc);
+        const absEnd = Y.createAbsolutePositionFromRelativePosition(relSel.end, targetDoc);
+        if (absStart && absEnd) {
+          el.selectionStart = absStart.index;
+          el.selectionEnd = absEnd.index;
+        }
+      });
+    };
+
+    const onYTextChange = () => {
+      if (disposed || !localYText) return;
+      const text = localYText.toString();
+      contentRef.current = text;
+      setContent(text);
+    };
+
+    const onYDocUpdate = (update, origin) => {
+      if (disposed || origin !== 'local') return;
+      if (!canEditRole(roleRef.current)) return;
+
+      if (socket.connected && isNonEmptyUpdate(update)) {
+        socket.emit('doc:update', {
+          documentId: id,
+          update,
+        });
+      } else if (!socket.connected) {
+        setSyncStatus('offline');
+      }
+    };
+
+    const attachLocalYDoc = (nextYDoc) => {
+      const nextYText = nextYDoc.getText('content');
+      localYDoc = nextYDoc;
+      localYText = nextYText;
+      ydocRef.current = nextYDoc;
+      yTextRef.current = nextYText;
+      nextYText.observe(onYTextChange);
+      nextYDoc.on('update', onYDocUpdate);
+      return nextYText;
+    };
+
+    /**
+     * Synchronously captures and detaches ONLY this effect's local Y.Doc & IndexedDB handle
+     * before any async teardown, preventing StrictMode unmount races.
+     */
+    const detachLocalYDoc = () => {
+      const docToDestroy = localYDoc;
+      const textToUnobserve = localYText;
+      const persToDestroy = localPersistence;
+
+      localYDoc = null;
+      localYText = null;
+      localPersistence = null;
+
+      if (ydocRef.current === docToDestroy) {
+        ydocRef.current = null;
+      }
+      if (yTextRef.current === textToUnobserve) {
+        yTextRef.current = null;
+      }
+
+      if (textToUnobserve) {
+        textToUnobserve.unobserve(onYTextChange);
+      }
+      if (docToDestroy) {
+        docToDestroy.off('update', onYDocUpdate);
+      }
+
+      return (async () => {
+        if (persToDestroy) {
+          try {
+            await persToDestroy.destroy();
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+        if (docToDestroy) {
+          try {
+            docToDestroy.destroy();
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      })();
+    };
+
+    /**
+     * Wipes local IndexedDB cache and replaces the active Y.Doc with authoritative
+     * server state (used for offline reconnect RBAC guard and epoch resets).
+     */
+    const replaceLocalDocWithAuthoritative = async (authoritativeBytes, nextEpoch) => {
+      await detachLocalYDoc();
+      try {
+        await clearDocument(getIdbName(id));
+      } catch {
+        // ignore if IDB unavailable
+      }
+      if (disposed) return;
+
+      const freshDoc = new Y.Doc();
+      const freshText = attachLocalYDoc(freshDoc);
+      try {
+        const freshPersistence = new IndexeddbPersistence(getIdbName(id), freshDoc);
+        localPersistence = freshPersistence;
+        await withTimeout(freshPersistence.whenSynced, IDB_SYNC_TIMEOUT_MS);
+      } catch {
+        // continue in-memory if IDB unavailable
+      }
+      if (disposed) return;
+
+      if (authoritativeBytes) {
+        Y.applyUpdate(freshDoc, authoritativeBytes, 'remote');
+      }
+
+      if (typeof nextEpoch === 'number') {
+        try {
+          localStorage.setItem(getEpochStorageKey(id), String(nextEpoch));
+        } catch {
+          // ignore
+        }
+      }
+
+      const text = freshText.toString();
+      contentRef.current = text;
+      setContent(text);
+    };
+
+    const emitJoinRoom = () => {
+      if (disposed || !socket.connected || !localYDoc) return;
+      socket.emit('doc:join', {
+        documentId: id,
+        stateVector: Y.encodeStateVector(localYDoc),
+      });
+    };
+
     socket.on('connect', () => {
+      if (disposed) return;
       setConnected(true);
       setSocketId(socket.id);
-      socket.emit('doc:join', { documentId: id });
+      if (hasHydratedRef.current) {
+        setSyncStatus('syncing');
+      }
+      emitJoinRoom();
+    });
+
+    socket.on('connect_error', (err) => {
+      if (disposed) return;
+      console.error('[Socket] connect_error:', err?.message || err);
+      setConnected(false);
+      setSyncStatus('offline');
     });
 
     socket.on('disconnect', () => {
+      if (disposed) return;
       setConnected(false);
+      setSyncStatus('offline');
     });
 
-    socket.on('doc:joined', (payload) => {
-      if (payload.documentId !== id) return;
+    socket.on('doc:joined', async (payload) => {
+      if (disposed || payload.documentId !== id) return;
+      if (!localYDoc || !localYText) return;
+
+      const joinedRole = payload.role || 'viewer';
+      const incomingUpdate = toUint8Array(payload.yjsUpdate);
+      const serverSv = toUint8Array(payload.serverStateVector);
+      const storedEpoch = Number(localStorage.getItem(getEpochStorageKey(id)) || 0);
+      const serverEpoch = Number(payload.docEpoch || 1);
+
+      const epochChanged = storedEpoch > 0 && storedEpoch !== serverEpoch;
+      const localUnacceptedDiff =
+        !canEditRole(joinedRole) && serverSv
+          ? Y.encodeStateAsUpdate(localYDoc, serverSv)
+          : null;
+      const hasUnacceptedOfflineEdits = isNonEmptyUpdate(localUnacceptedDiff);
+
+      if (epochChanged || hasUnacceptedOfflineEdits) {
+        await replaceLocalDocWithAuthoritative(incomingUpdate, serverEpoch);
+        if (hasUnacceptedOfflineEdits) {
+          toast.error('Your offline edits were discarded because your access is now Read-Only.');
+        }
+      } else {
+        const relSel = hasHydratedRef.current ? captureRelativeSelection() : null;
+        if (incomingUpdate) {
+          Y.applyUpdate(localYDoc, incomingUpdate, 'remote');
+        } else if (!hasHydratedRef.current && typeof payload.content === 'string') {
+          applyTextDiffToYText(localYText, payload.content, 'remote');
+        }
+        if (relSel) {
+          restoreRelativeSelection(relSel);
+        }
+
+        try {
+          localStorage.setItem(getEpochStorageKey(id), String(serverEpoch));
+        } catch {
+          // ignore
+        }
+
+        // Push any offline edits buffered in IndexedDB while disconnected (Editors & Admins only)
+        if (serverSv && canEditRole(joinedRole)) {
+          const clientDiff = Y.encodeStateAsUpdate(localYDoc, serverSv);
+          if (isNonEmptyUpdate(clientDiff)) {
+            socket.emit('doc:update', {
+              documentId: id,
+              update: clientDiff,
+            });
+          }
+        }
+      }
+
+      if (disposed) return;
+
+      hasHydratedRef.current = true;
+      roleRef.current = joinedRole;
+      const hydratedText = localYText?.toString() ?? '';
+      contentRef.current = hydratedText;
+      setContent(hydratedText);
       setTitle(payload.title || 'Untitled Document');
-      setContent(payload.content ?? '');
-      contentRef.current = payload.content ?? '';
       setVersionNumber(payload.versionNumber || 1);
-      setRole(payload.role || 'viewer');
+      setRole(joinedRole);
+      setDocumentData((prev) =>
+        prev ? { ...prev, role: joinedRole, title: payload.title || prev.title } : prev
+      );
       setActiveUsers(payload.users || []);
+      setSyncStatus('synced');
+
+      // Broadcast initial cursor position so remote collaborators immediately see our marker
+      socket.emit('awareness:update', {
+        documentId: id,
+        cursor: latestCursorRef.current,
+        selection: latestSelectionRef.current,
+        isTyping: false,
+      });
     });
 
-    socket.on('presence:update', ({ users }) => {
+    socket.on('presence:update', ({ documentId: eventDocId, users }) => {
+      if (disposed || (eventDocId && eventDocId !== id)) return;
       setActiveUsers(users || []);
     });
 
-    socket.on('doc:update', ({ content: incomingContent, socketId: senderSocketId, cursor }) => {
-      const prevContent = contentRef.current;
-      const el = textareaRef.current;
-      let nextSelection = null;
+    const handleIncomingCrdtUpdate = ({ documentId: eventDocId, update, socketId: senderSocketId }) => {
+      if (disposed || (eventDocId && eventDocId !== id)) return;
+      if (senderSocketId && senderSocketId === socket.id) return;
+      if (!localYDoc) return;
+      const bytes = toUint8Array(update);
+      if (!bytes) return;
 
-      if (el && document.activeElement === el) {
-        nextSelection = adjustSelection(
-          prevContent,
-          incomingContent,
-          el.selectionStart,
-          el.selectionEnd
-        );
+      const relSel = captureRelativeSelection();
+      Y.applyUpdate(localYDoc, bytes, 'remote');
+      restoreRelativeSelection(relSel);
+    };
+
+    socket.on('doc:update', handleIncomingCrdtUpdate);
+    socket.on('doc:yjs-update', handleIncomingCrdtUpdate);
+
+    socket.on(
+      'doc:update-rejected',
+      async ({ documentId: eventDocId, code, message, role: nextRole, authoritativeState }) => {
+        if (disposed || (eventDocId && eventDocId !== id)) return;
+        if (nextRole) {
+          roleRef.current = nextRole;
+          setRole(nextRole);
+          setDocumentData((prev) => (prev ? { ...prev, role: nextRole } : prev));
+        }
+        if (code === 'FORBIDDEN_READ_ONLY') {
+          const authBytes = toUint8Array(authoritativeState);
+          if (authBytes) {
+            await replaceLocalDocWithAuthoritative(authBytes);
+          }
+        }
+        toast.error(message || 'Your update was rejected by the server.');
       }
+    );
 
-      contentRef.current = incomingContent;
-      setContent(incomingContent);
-
-      if (cursor && senderSocketId) {
-        setActiveUsers((prev) =>
-          prev.map((u) => (u.socketId === senderSocketId ? { ...u, cursor } : u))
-        );
-      }
-
-      if (nextSelection && el) {
-        requestAnimationFrame(() => {
-          el.selectionStart = nextSelection.selStart;
-          el.selectionEnd = nextSelection.selEnd;
-        });
-      }
-    });
-
-    socket.on('doc:title-updated', ({ title: updatedTitle }) => {
+    socket.on('doc:title-updated', ({ documentId: eventDocId, title: updatedTitle }) => {
+      if (disposed || (eventDocId && eventDocId !== id)) return;
       setTitle(updatedTitle);
       setDocumentData((prev) => (prev ? { ...prev, title: updatedTitle } : prev));
     });
 
-    socket.on('cursor:updated', ({ socketId: remoteSocketId, cursor }) => {
-      setActiveUsers((prev) =>
-        prev.map((u) => (u.socketId === remoteSocketId ? { ...u, cursor } : u))
-      );
+    // Ephemeral awareness events (completely decoupled from durable doc:update)
+    socket.on('awareness:update', (payload) => {
+      if (disposed || (payload.documentId && payload.documentId !== id)) return;
+      setActiveUsers((prev) => {
+        const exists = prev.some((u) => u.socketId === payload.socketId);
+        if (exists) {
+          return prev.map((u) =>
+            u.socketId === payload.socketId
+              ? {
+                  ...u,
+                  role: payload.role ?? u.role,
+                  cursor: payload.cursor ?? u.cursor,
+                  selection: payload.selection ?? u.selection,
+                  isTyping: typeof payload.isTyping === 'boolean' ? payload.isTyping : u.isTyping,
+                }
+              : u
+          );
+        }
+        return [
+          ...prev,
+          {
+            socketId: payload.socketId,
+            userId: payload.userId,
+            name: payload.name,
+            avatarColor: payload.avatarColor,
+            role: payload.role || 'viewer',
+            cursor: payload.cursor || { line: 1, column: 1, offset: 0 },
+            selection: payload.selection || null,
+            isTyping: Boolean(payload.isTyping),
+          },
+        ];
+      });
     });
 
-    socket.on('typing:updated', ({ socketId: remoteSocketId, isTyping }) => {
-      setActiveUsers((prev) =>
-        prev.map((u) => (u.socketId === remoteSocketId ? { ...u, isTyping } : u))
-      );
+    socket.on('awareness:remove', ({ documentId: eventDocId, socketId: removedSocketId }) => {
+      if (disposed || (eventDocId && eventDocId !== id)) return;
+      setActiveUsers((prev) => prev.filter((u) => u.socketId !== removedSocketId));
     });
 
-    socket.on('doc:rolled-back', ({ title: restoredTitle, content: restoredContent, versionNumber: nextVer, restoredFromVersion, restoredBy }) => {
-      setTitle(restoredTitle);
-      setContent(restoredContent);
-      contentRef.current = restoredContent;
-      setVersionNumber(nextVer);
-      toast.success(
-        `${restoredBy?.name || 'A collaborator'} restored v${restoredFromVersion}`
-      );
-    });
+    socket.on(
+      'doc:rolled-back',
+      ({
+        documentId: eventDocId,
+        title: restoredTitle,
+        content: restoredContent,
+        yjsUpdate,
+        versionNumber: nextVer,
+        docEpoch: nextEpoch,
+        restoredFromVersion,
+        restoredBy,
+      }) => {
+        if (disposed || (eventDocId && eventDocId !== id)) return;
+        if (!localYDoc || !localYText) return;
 
-    socket.on('doc:permission-updated', ({ userId, role: nextRole }) => {
+        const relSel = captureRelativeSelection();
+        const bytes = toUint8Array(yjsUpdate);
+        if (bytes) {
+          Y.applyUpdate(localYDoc, bytes, 'remote');
+        } else if (typeof restoredContent === 'string') {
+          applyTextDiffToYText(localYText, restoredContent, 'remote');
+        }
+        restoreRelativeSelection(relSel);
+
+        if (typeof nextEpoch === 'number') {
+          try {
+            localStorage.setItem(getEpochStorageKey(id), String(nextEpoch));
+          } catch {
+            // ignore
+          }
+        }
+
+        setTitle(restoredTitle);
+        setDocumentData((prev) => (prev ? { ...prev, title: restoredTitle } : prev));
+        setVersionNumber(nextVer);
+        toast.success(`${restoredBy?.name || 'Document Admin'} restored v${restoredFromVersion}`);
+      }
+    );
+
+    socket.on('doc:permission-updated', ({ documentId: eventDocId, userId, role: nextRole }) => {
+      if (disposed || (eventDocId && eventDocId !== id)) return;
       if (userId === user?.id) {
+        roleRef.current = nextRole;
         setRole(nextRole);
-        toast(`Your access level changed to ${nextRole}`);
+        setDocumentData((prev) => (prev ? { ...prev, role: nextRole } : prev));
+        if (!isAdminRole(nextRole)) {
+          setIsRenaming(false);
+        }
+        if (nextRole === 'viewer') {
+          isTypingRef.current = false;
+          toast.error('Your access was restricted to Read-Only (Viewer).');
+        } else {
+          toast.success(`Your access level changed to ${nextRole}.`);
+        }
       }
     });
 
-    socket.on('doc:access-revoked', ({ userId }) => {
-      if (userId === user?.id) {
-        toast.error('Your access to this document was revoked.');
-        navigate('/', { replace: true });
+    socket.on('doc:access-revoked', async ({ documentId: eventDocId, userId, reason }) => {
+      if (disposed || (eventDocId && eventDocId !== id)) return;
+      if (!userId || userId === user?.id) {
+        socket.disconnect();
+        await detachLocalYDoc();
+        try {
+          await clearDocument(getIdbName(id));
+        } catch {
+          // ignore
+        }
+        const msg = reason || 'Your access to this document was revoked by the document admin.';
+        toast.error(msg);
+        setAccessRevoked({ revoked: true, reason: msg });
       }
     });
 
-    socket.on('doc:deleted', () => {
-      toast.error('This document was deleted by the owner.');
+    socket.on('doc:deleted', async ({ documentId: eventDocId } = {}) => {
+      if (disposed || (eventDocId && eventDocId !== id)) return;
+      socket.disconnect();
+      await detachLocalYDoc();
+      try {
+        await clearDocument(getIdbName(id));
+      } catch {
+        // ignore
+      }
+      toast.error('This document was deleted by the admin.');
       navigate('/', { replace: true });
     });
 
     socket.on('doc:error', ({ message }) => {
+      if (disposed) return;
       toast.error(message);
     });
 
-    socket.connect();
+    // Hydrate local Y.Doc from IndexedDB before connecting to server
+    (async () => {
+      const ydoc = new Y.Doc();
+      const yText = attachLocalYDoc(ydoc);
+
+      try {
+        const persistence = new IndexeddbPersistence(getIdbName(id), ydoc);
+        localPersistence = persistence;
+        await withTimeout(persistence.whenSynced, IDB_SYNC_TIMEOUT_MS);
+      } catch {
+        // IndexedDB may be unavailable in private browsing; continue in-memory
+      }
+      if (disposed) return;
+
+      const cachedText = yText.toString();
+      if (cachedText) {
+        contentRef.current = cachedText;
+        setContent(cachedText);
+      }
+
+      socket.connect();
+    })();
 
     return () => {
+      disposed = true;
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      socket.emit('doc:leave', { documentId: id });
+      if (awarenessTimerRef.current) clearTimeout(awarenessTimerRef.current);
+      if (socket.connected) {
+        socket.emit('doc:leave', { documentId: id });
+      }
       socket.disconnect();
-      socketRef.current = null;
+      if (socketRef.current === socket) {
+        socketRef.current = null;
+      }
+      hasHydratedRef.current = false;
+      detachLocalYDoc();
     };
-  }, [id, token, loadError, user?.id, navigate]);
+  }, [id, token, loadError, accessRevoked.revoked, user?.id, navigate]);
+
+  const emitAwareness = useCallback(
+    ({
+      cursor = latestCursorRef.current,
+      selection = latestSelectionRef.current,
+      isTyping,
+      immediate = false,
+    } = {}) => {
+      const socket = socketRef.current;
+      if (!socket?.connected) return;
+
+      const sendNow = () => {
+        lastAwarenessSentRef.current = Date.now();
+        socket.emit('awareness:update', {
+          documentId: id,
+          cursor,
+          selection,
+          ...(typeof isTyping === 'boolean' ? { isTyping } : {}),
+        });
+      };
+
+      const elapsed = Date.now() - lastAwarenessSentRef.current;
+      if (immediate || elapsed >= AWARENESS_THROTTLE_MS) {
+        if (awarenessTimerRef.current) {
+          clearTimeout(awarenessTimerRef.current);
+          awarenessTimerRef.current = null;
+        }
+        sendNow();
+      } else if (!awarenessTimerRef.current) {
+        awarenessTimerRef.current = setTimeout(() => {
+          awarenessTimerRef.current = null;
+          sendNow();
+        }, AWARENESS_THROTTLE_MS - elapsed);
+      }
+    },
+    [id]
+  );
 
   const markSaving = useCallback(() => {
     setSaveState('saving');
@@ -238,44 +703,99 @@ export default function EditorPage() {
   const handleContentChange = useCallback(
     (nextContent, cursor = null) => {
       if (!canEdit) return;
-      setContent(nextContent);
-      contentRef.current = nextContent;
+      if (cursor) {
+        latestCursorRef.current = cursor;
+      }
+
+      // Apply optimistically at 0ms latency to local Y.Doc (persisted automatically via y-indexeddb)
+      if (yTextRef.current) {
+        applyTextDiffToYText(yTextRef.current, nextContent, 'local');
+      } else {
+        setContent(nextContent);
+        contentRef.current = nextContent;
+      }
+
       markSaving();
 
-      const socket = socketRef.current;
-      if (socket?.connected) {
-        socket.emit('doc:edit', { documentId: id, content: nextContent, cursor });
-
+      if (socketRef.current?.connected) {
         if (!isTypingRef.current) {
           isTypingRef.current = true;
-          socket.emit('typing:start', { documentId: id });
+          emitAwareness({
+            cursor: cursor || latestCursorRef.current,
+            isTyping: true,
+            immediate: true,
+          });
         }
         if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
         typingTimerRef.current = setTimeout(() => {
           isTypingRef.current = false;
-          socket.emit('typing:stop', { documentId: id });
+          emitAwareness({ isTyping: false, immediate: true });
         }, 1200);
       }
     },
-    [canEdit, id, markSaving]
+    [canEdit, markSaving, emitAwareness]
   );
 
   const handleCursorMove = useCallback(
-    (cursor) => {
-      const socket = socketRef.current;
-      if (socket?.connected) {
-        socket.emit('cursor:move', { documentId: id, cursor });
-      }
+    (cursor, selection = null) => {
+      latestCursorRef.current = cursor;
+      latestSelectionRef.current = selection;
+      emitAwareness({ cursor, selection });
     },
-    [id]
+    [emitAwareness]
   );
 
-  const handleTitleChange = (e) => {
-    if (!canEdit) return;
-    const nextTitle = e.target.value;
-    setTitle(nextTitle);
-    markSaving();
-    socketRef.current?.emit('doc:title', { documentId: id, title: nextTitle });
+  const startRename = () => {
+    if (!isAdmin) return;
+    setRenameDraft(title);
+    setIsRenaming(true);
+  };
+
+  const cancelRename = () => {
+    setIsRenaming(false);
+    setRenameDraft('');
+  };
+
+  const handleSaveRename = async (e) => {
+    e?.preventDefault();
+    if (!isAdmin) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      toast.error('Document name cannot be empty.');
+      return;
+    }
+    if (trimmed === title) {
+      setIsRenaming(false);
+      return;
+    }
+
+    setSavingRename(true);
+    try {
+      const data = await documentsApi.update(id, { title: trimmed });
+      const updatedTitle = data.document?.title || trimmed;
+      setTitle(updatedTitle);
+      setDocumentData((prev) => (prev ? { ...prev, title: updatedTitle } : prev));
+      setIsRenaming(false);
+      toast.success('Document renamed');
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Failed to rename document'));
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
+  const handleDeleteDocument = async () => {
+    if (!isAdmin) return;
+    if (!window.confirm(`Delete "${title}" permanently? This cannot be undone.`)) {
+      return;
+    }
+    try {
+      await documentsApi.remove(id);
+      toast.success('Document deleted');
+      navigate('/', { replace: true });
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Failed to delete document'));
+    }
   };
 
   const handleToolbarAction = (action) => {
@@ -363,6 +883,29 @@ export default function EditorPage() {
     }
   };
 
+  if (accessRevoked.revoked) {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center bg-slate-50 p-4 text-center">
+        <div className="max-w-md rounded-2xl border border-red-200 bg-white p-8 shadow-sm">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-red-50 text-red-600">
+            <ShieldAlert className="h-6 w-6" />
+          </div>
+          <h1 className="mt-4 text-lg font-semibold text-slate-900">Access Revoked</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            {accessRevoked.reason || 'You no longer have permission to view or edit this document.'}
+          </p>
+          <Link
+            to="/"
+            className="mt-6 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            <span>Back to Workspace</span>
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   if (loading) {
     return (
       <div className="flex h-screen items-center justify-center bg-slate-50">
@@ -392,6 +935,15 @@ export default function EditorPage() {
     );
   }
 
+  const syncLabel =
+    syncStatus === 'synced'
+      ? 'Live · CRDT Synced'
+      : syncStatus === 'syncing'
+      ? 'Syncing...'
+      : syncStatus === 'offline'
+      ? 'Offline · IndexedDB Cached'
+      : 'Connecting...';
+
   return (
     <div className="flex h-screen flex-col bg-slate-100">
       {/* Top Editor Header */}
@@ -406,25 +958,70 @@ export default function EditorPage() {
           </Link>
 
           <div className="min-w-0 flex-1 max-w-md">
-            <input
-              type="text"
-              value={title}
-              readOnly={!canEdit}
-              onChange={handleTitleChange}
-              placeholder="Untitled Document"
-              className="w-full truncate rounded-lg border border-transparent px-2 py-1 text-base font-semibold text-slate-900 outline-none transition hover:border-slate-200 focus:border-indigo-400 focus:bg-slate-50"
-            />
-            <div className="flex items-center gap-2.5 px-2 text-[11px] text-slate-500">
+            {/* Document Title: Clean read-only text; explicit Rename button for Document Admins ONLY */}
+            {isAdmin && isRenaming ? (
+              <form onSubmit={handleSaveRename} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={160}
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') cancelRename();
+                  }}
+                  placeholder="Document name"
+                  className="min-w-0 flex-1 rounded-lg border border-indigo-400 bg-slate-50 px-2 py-0.5 text-base font-semibold text-slate-900 outline-none ring-2 ring-indigo-100"
+                />
+                <button
+                  type="submit"
+                  disabled={savingRename || !renameDraft.trim()}
+                  title="Save name"
+                  className="rounded-md bg-indigo-600 p-1 text-white transition hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelRename}
+                  title="Cancel"
+                  className="rounded-md border border-slate-200 p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-1.5 px-1">
+                <h1
+                  className="truncate text-base font-semibold text-slate-900 select-text"
+                  title={title}
+                >
+                  {title || 'Untitled Document'}
+                </h1>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={startRename}
+                    title="Rename document (Admin only)"
+                    className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-indigo-600"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="mt-0.5 flex items-center gap-2.5 px-1 text-[11px] text-slate-500">
               <span className="inline-flex items-center gap-1">
-                {connected ? (
+                {connected && syncStatus === 'synced' ? (
                   <>
                     <Wifi className="h-3 w-3 text-emerald-500" />
-                    <span className="text-emerald-700 font-medium">Live</span>
+                    <span className="font-medium text-emerald-700">{syncLabel}</span>
                   </>
                 ) : (
                   <>
                     <WifiOff className="h-3 w-3 text-amber-500" />
-                    <span className="text-amber-700 font-medium">Reconnecting...</span>
+                    <span className="font-medium text-amber-700">{syncLabel}</span>
                   </>
                 )}
               </span>
@@ -546,6 +1143,17 @@ export default function EditorPage() {
             )}
           </div>
 
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={handleDeleteDocument}
+              title="Delete document (Admin only)"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-600 transition hover:bg-red-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowShareModal(true)}
@@ -556,6 +1164,14 @@ export default function EditorPage() {
           </button>
         </div>
       </header>
+
+      {/* Read-Only Banner for Viewers */}
+      {!canEdit && (
+        <div className="flex items-center justify-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs font-medium text-amber-800">
+          <Lock className="h-3.5 w-3.5" />
+          <span>Read-Only Mode — You have Viewer access to this document.</span>
+        </div>
+      )}
 
       {/* Formatting Toolbar */}
       {viewMode !== 'preview' && (
@@ -617,14 +1233,15 @@ export default function EditorPage() {
       {showHistoryModal && (
         <VersionHistoryModal
           documentId={id}
-          canEdit={canEdit}
+          isAdmin={isAdmin}
           onClose={() => setShowHistoryModal(false)}
           onRolledBack={(data) => {
             if (data?.document) {
               setTitle(data.document.title);
-              setContent(data.document.content);
-              contentRef.current = data.document.content;
               setVersionNumber(data.document.currentVersionNumber);
+              if (!socketRef.current?.connected && yTextRef.current) {
+                applyTextDiffToYText(yTextRef.current, data.document.content, 'remote');
+              }
             }
           }}
         />

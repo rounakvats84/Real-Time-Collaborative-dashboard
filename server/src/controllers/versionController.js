@@ -1,8 +1,34 @@
+import * as Y from 'yjs';
 import Document from '../models/Document.js';
 import DocumentVersion from '../models/DocumentVersion.js';
 import { AppError } from '../middleware/errorHandler.js';
-import { canEdit, canView, getDocumentRole } from '../utils/permissions.js';
-import collaborationStore from '../services/collaborationStore.js';
+import { canEdit, canView, getDocumentRole, isAdmin } from '../utils/permissions.js';
+import defaultStore from '../services/collaborationStore.js';
+import defaultBus from '../services/redisBus.js';
+import defaultMetrics from '../services/metricsService.js';
+import { toUint8Array } from '../utils/yjsHelpers.js';
+import { notifyRollback } from '../utils/realtimeNotify.js';
+
+function getServices(req) {
+  return {
+    io: req.app.get('io'),
+    store: req.app.get('collaborationStore') || defaultStore,
+    bus: req.app.get('redisBus') || defaultBus,
+    metrics: req.app.get('metricsService') || defaultMetrics,
+  };
+}
+
+function decodeTextFromSnapshot(snapshot) {
+  const bytes = toUint8Array(snapshot);
+  if (!bytes) return '';
+  const tempDoc = new Y.Doc();
+  try {
+    Y.applyUpdate(tempDoc, bytes);
+    return tempDoc.getText('content').toString();
+  } finally {
+    tempDoc.destroy();
+  }
+}
 
 export async function listVersions(req, res, next) {
   try {
@@ -24,7 +50,13 @@ export async function listVersions(req, res, next) {
     const formatted = versions.map((v) => ({
       id: v._id.toString(),
       versionNumber: v.versionNumber,
-      label: v.label || (v.type === 'auto' ? 'Auto-saved snapshot' : `Version ${v.versionNumber}`),
+      label:
+        v.label ||
+        (v.type === 'compaction'
+          ? 'Auto-Compaction'
+          : v.type === 'auto'
+            ? 'Auto-saved snapshot'
+            : `Version ${v.versionNumber}`),
       type: v.type,
       title: v.title,
       contentLength: (v.content || '').length,
@@ -62,6 +94,7 @@ export async function getVersion(req, res, next) {
       _id: req.params.versionId,
       document: doc._id,
     })
+      .select('+snapshot')
       .populate('createdBy', 'name email avatarColor')
       .lean();
 
@@ -69,16 +102,27 @@ export async function getVersion(req, res, next) {
       throw new AppError('Version snapshot not found.', 404);
     }
 
+    const resolvedContent =
+      typeof version.content === 'string' && version.content.length > 0
+        ? version.content
+        : version.snapshot
+          ? decodeTextFromSnapshot(version.snapshot)
+          : version.content ?? '';
+
     res.json({
       version: {
         id: version._id.toString(),
         versionNumber: version.versionNumber,
         label:
           version.label ||
-          (version.type === 'auto' ? 'Auto-saved snapshot' : `Version ${version.versionNumber}`),
+          (version.type === 'compaction'
+            ? 'Auto-Compaction'
+            : version.type === 'auto'
+              ? 'Auto-saved snapshot'
+              : `Version ${version.versionNumber}`),
         type: version.type,
         title: version.title,
-        content: version.content,
+        content: resolvedContent,
         createdBy: version.createdBy
           ? {
               id: version.createdBy._id.toString(),
@@ -104,10 +148,11 @@ export async function createCheckpoint(req, res, next) {
 
     const role = getDocumentRole(doc, req.user._id);
     if (!canEdit(role)) {
-      throw new AppError('Only editors and owners can create version checkpoints.', 403);
+      throw new AppError('Only editors and admins can create version checkpoints.', 403);
     }
 
-    const live = collaborationStore.getLatestContent(doc._id.toString());
+    const { store } = getServices(req);
+    const live = store.getLatestContent(doc._id.toString());
     const currentTitle = live ? live.title : doc.title;
     const currentContent = live ? live.content : doc.content;
 
@@ -117,13 +162,20 @@ export async function createCheckpoint(req, res, next) {
     doc.content = currentContent;
     doc.currentVersionNumber = nextVersionNumber;
     doc.lastEditedBy = req.user._id;
-    await doc.save();
 
-    collaborationStore.syncExternalUpdate(doc._id.toString(), {
+    const { crdtState, docEpoch } = await store.applyExternalContentUpdate(doc._id.toString(), {
       title: doc.title,
-      content: doc.content,
       versionNumber: nextVersionNumber,
+      userId: req.user._id.toString(),
+      compact: true,
     });
+    if (crdtState) {
+      doc.crdtState = crdtState;
+      doc.latestSnapshot = crdtState;
+      doc.pendingUpdateCount = 0;
+    }
+
+    await doc.save();
 
     const label = (req.body.label || '').trim() || `Checkpoint v${nextVersionNumber}`;
     const version = await DocumentVersion.create({
@@ -133,6 +185,8 @@ export async function createCheckpoint(req, res, next) {
       type: 'checkpoint',
       title: currentTitle,
       content: currentContent,
+      snapshot: crdtState || null,
+      docEpoch: docEpoch || doc.docEpoch || 1,
       createdBy: req.user._id,
     });
 
@@ -166,6 +220,15 @@ export async function createCheckpoint(req, res, next) {
   }
 }
 
+/**
+ * CRDT-Safe Version Rollback (Document Admin Only).
+ *
+ * Strategy: Transaction-Based Diff/Replace.
+ * Applies the target snapshot's Markdown content as a single atomic origin-tagged ('rollback')
+ * Yjs transaction inside the active Y.Doc, compacts the state, persists a rollback
+ * DocumentVersion snapshot, propagates to peer instances via Redis Bus, and broadcasts
+ * the resulting binary Yjs update so all connected peers converge cleanly.
+ */
 export async function rollbackVersion(req, res, next) {
   try {
     const doc = await Document.findById(req.params.id);
@@ -174,50 +237,74 @@ export async function rollbackVersion(req, res, next) {
     }
 
     const role = getDocumentRole(doc, req.user._id);
-    if (!canEdit(role)) {
-      throw new AppError('Only editors and owners can restore older versions.', 403);
+    if (!isAdmin(role)) {
+      throw new AppError('Only document admins can trigger version rollback.', 403);
     }
 
     const targetVersion = await DocumentVersion.findOne({
       _id: req.params.versionId,
       document: doc._id,
-    }).lean();
+    })
+      .select('+snapshot')
+      .lean();
 
     if (!targetVersion) {
       throw new AppError('Target version snapshot not found.', 404);
     }
 
-    const live = collaborationStore.getLatestContent(doc._id.toString());
+    const restoredContent = targetVersion.snapshot
+      ? decodeTextFromSnapshot(targetVersion.snapshot)
+      : targetVersion.content ?? '';
+
+    const { io, store, bus, metrics } = getServices(req);
+    const docId = doc._id.toString();
+    const live = store.getLatestContent(docId);
     const nextVersionNumber = Math.max(doc.currentVersionNumber, live?.versionNumber || 1) + 1;
 
     doc.title = targetVersion.title || doc.title;
-    doc.content = targetVersion.content ?? '';
+    doc.content = restoredContent;
     doc.currentVersionNumber = nextVersionNumber;
     doc.lastEditedBy = req.user._id;
+
+    const { crdtState, yjsUpdate, docEpoch } = await store.applyExternalContentUpdate(docId, {
+      title: doc.title,
+      content: restoredContent,
+      versionNumber: nextVersionNumber,
+      userId: req.user._id.toString(),
+      origin: 'rollback',
+      compact: true,
+    });
+    if (crdtState) {
+      doc.crdtState = crdtState;
+      doc.latestSnapshot = crdtState;
+      doc.pendingUpdateCount = 0;
+    }
+
     await doc.save();
 
     const restoredVersion = await DocumentVersion.create({
       document: doc._id,
       versionNumber: nextVersionNumber,
-      label: `Restored from v${targetVersion.versionNumber}`,
+      label: `Rollback to v${targetVersion.versionNumber}`,
       type: 'rollback',
       title: doc.title,
       content: doc.content,
+      snapshot: crdtState || null,
+      docEpoch: docEpoch || doc.docEpoch || 1,
       createdBy: req.user._id,
     });
 
-    const docId = doc._id.toString();
-    collaborationStore.syncExternalUpdate(docId, {
-      title: doc.title,
-      content: doc.content,
-      versionNumber: nextVersionNumber,
-    });
+    metrics.recordRollback();
 
-    const io = req.app.get('io');
-    io?.to(`doc:${docId}`).emit('doc:rolled-back', {
+    await notifyRollback({
+      io,
+      bus,
+      docId,
       title: doc.title,
       content: doc.content,
+      yjsUpdate,
       versionNumber: nextVersionNumber,
+      docEpoch: docEpoch || doc.docEpoch || 1,
       restoredFromVersion: targetVersion.versionNumber,
       restoredBy: {
         id: req.user._id.toString(),

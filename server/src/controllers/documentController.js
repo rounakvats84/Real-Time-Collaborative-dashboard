@@ -1,10 +1,27 @@
 import crypto from 'crypto';
 import Document from '../models/Document.js';
+import DocumentUpdate from '../models/DocumentUpdate.js';
 import DocumentVersion from '../models/DocumentVersion.js';
 import User from '../models/User.js';
 import { AppError } from '../middleware/errorHandler.js';
-import { canEdit, canView, getDocumentRole, isOwner } from '../utils/permissions.js';
-import collaborationStore from '../services/collaborationStore.js';
+import { canEdit, canView, getDocumentRole, isAdmin } from '../utils/permissions.js';
+import defaultStore from '../services/collaborationStore.js';
+import defaultBus from '../services/redisBus.js';
+import { createInitialCrdtState } from '../utils/yjsHelpers.js';
+import {
+  notifyDocDeleted,
+  notifyExternalUpdate,
+  notifyRoleUpdated,
+  notifyUserKicked,
+} from '../utils/realtimeNotify.js';
+
+function getServices(req) {
+  return {
+    io: req.app.get('io'),
+    store: req.app.get('collaborationStore') || defaultStore,
+    bus: req.app.get('redisBus') || defaultBus,
+  };
+}
 
 function formatDocumentResponse(doc, userId) {
   const role = getDocumentRole(doc, userId);
@@ -42,12 +59,13 @@ function formatDocumentResponse(doc, userId) {
         }
       : null,
     currentVersionNumber: obj.currentVersionNumber,
+    docEpoch: obj.docEpoch ?? 1,
     role,
     createdAt: obj.createdAt,
     updatedAt: obj.updatedAt,
   };
 
-  if (isOwner(role)) {
+  if (isAdmin(role)) {
     response.inviteLink = {
       enabled: Boolean(obj.inviteLink?.enabled),
       role: obj.inviteLink?.role || 'viewer',
@@ -89,7 +107,10 @@ export async function listDocuments(req, res, next) {
 
     const formatted = docs.map((doc) => {
       const role = getDocumentRole(doc, userId);
-      const plainText = (doc.content || '').replace(/[#*_`>\-\[\]()!]/g, ' ').replace(/\s+/g, ' ').trim();
+      const plainText = (doc.content || '')
+        .replace(/[#*_`>\-\[\]()!]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
       return {
         id: doc._id.toString(),
         title: doc.title,
@@ -120,6 +141,7 @@ export async function listDocuments(req, res, next) {
             }
           : null,
         currentVersionNumber: doc.currentVersionNumber,
+        docEpoch: doc.docEpoch ?? 1,
         role,
         createdAt: doc.createdAt,
         updatedAt: doc.updatedAt,
@@ -137,10 +159,14 @@ export async function createDocument(req, res, next) {
     const userId = req.user._id;
     const title = (req.body.title || '').trim() || 'Untitled Document';
     const content = typeof req.body.content === 'string' ? req.body.content : '';
+    const initialSnapshot = createInitialCrdtState(content);
 
     const doc = await Document.create({
       title,
       content,
+      crdtState: initialSnapshot,
+      latestSnapshot: initialSnapshot,
+      docEpoch: 1,
       owner: userId,
       lastEditedBy: userId,
       currentVersionNumber: 1,
@@ -153,6 +179,8 @@ export async function createDocument(req, res, next) {
       type: 'checkpoint',
       title: doc.title,
       content: doc.content,
+      snapshot: initialSnapshot,
+      docEpoch: 1,
       createdBy: userId,
     });
 
@@ -185,12 +213,14 @@ export async function getDocument(req, res, next) {
       throw new AppError('You do not have permission to view this document.', 403);
     }
 
+    const { store } = getServices(req);
     const response = formatDocumentResponse(doc, req.user._id);
-    const live = collaborationStore.getLatestContent(req.params.id);
+    const live = store.getLatestContent(req.params.id);
     if (live) {
       response.content = live.content;
       response.title = live.title;
       response.currentVersionNumber = live.versionNumber;
+      response.docEpoch = live.docEpoch;
     }
 
     res.json({ document: response });
@@ -211,7 +241,14 @@ export async function updateDocument(req, res, next) {
       throw new AppError('You only have read-only access to this document.', 403);
     }
 
+    const docId = doc._id.toString();
     const titleChanged = typeof req.body.title === 'string' && req.body.title.trim() !== doc.title;
+    const contentChanged = typeof req.body.content === 'string' && req.body.content !== doc.content;
+
+    if (titleChanged && !isAdmin(role)) {
+      throw new AppError('Only a document admin can rename this document.', 403);
+    }
+
     if (typeof req.body.title === 'string') {
       doc.title = req.body.title.trim() || 'Untitled Document';
     }
@@ -219,21 +256,32 @@ export async function updateDocument(req, res, next) {
       doc.content = req.body.content;
     }
     doc.lastEditedBy = req.user._id;
+
+    const { io, store, bus } = getServices(req);
+    const { crdtState, yjsUpdate, docEpoch } = await store.applyExternalContentUpdate(docId, {
+      title: doc.title,
+      content: contentChanged ? doc.content : undefined,
+      versionNumber: doc.currentVersionNumber,
+      userId: req.user._id.toString(),
+    });
+    if (crdtState) {
+      doc.crdtState = crdtState;
+      doc.latestSnapshot = crdtState;
+      doc.pendingUpdateCount = 0;
+    }
+
     await doc.save();
 
-    collaborationStore.syncExternalUpdate(doc._id.toString(), {
+    await notifyExternalUpdate({
+      io,
+      bus,
+      docId,
+      titleChanged,
       title: doc.title,
-      content: doc.content,
-      versionNumber: doc.currentVersionNumber,
+      yjsUpdate,
+      user: { id: req.user._id.toString(), name: req.user.name },
+      docEpoch,
     });
-
-    if (titleChanged) {
-      const io = req.app.get('io');
-      io?.to(`doc:${doc._id.toString()}`).emit('doc:title-updated', {
-        title: doc.title,
-        updatedBy: { id: req.user._id.toString(), name: req.user.name },
-      });
-    }
 
     const populated = await Document.findById(doc._id)
       .populate('owner', 'name email avatarColor')
@@ -254,16 +302,19 @@ export async function deleteDocument(req, res, next) {
     }
 
     const role = getDocumentRole(doc, req.user._id);
-    if (!isOwner(role)) {
-      throw new AppError('Only the document owner can delete this document.', 403);
+    if (!isAdmin(role)) {
+      throw new AppError('Only a document admin can delete this document.', 403);
     }
 
     const docId = doc._id.toString();
-    await DocumentVersion.deleteMany({ document: doc._id });
+    await Promise.all([
+      DocumentVersion.deleteMany({ document: doc._id }),
+      DocumentUpdate.deleteMany({ documentId: doc._id }),
+    ]);
     await doc.deleteOne();
 
-    const io = req.app.get('io');
-    io?.to(`doc:${docId}`).emit('doc:deleted', { documentId: docId });
+    const { bus } = getServices(req);
+    await notifyDocDeleted({ bus, docId });
 
     res.json({ message: 'Document deleted successfully.' });
   } catch (err) {
@@ -279,8 +330,8 @@ export async function shareDocument(req, res, next) {
     }
 
     const role = getDocumentRole(doc, req.user._id);
-    if (!isOwner(role)) {
-      throw new AppError('Only the document owner can manage collaborators.', 403);
+    if (!isAdmin(role)) {
+      throw new AppError('Only a document admin can manage collaborators.', 403);
     }
 
     const targetEmail = req.body.email.toLowerCase().trim();
@@ -290,7 +341,7 @@ export async function shareDocument(req, res, next) {
     }
 
     if (targetUser._id.toString() === doc.owner.toString()) {
-      throw new AppError('You are already the owner of this document.', 400);
+      throw new AppError('The document creator is already a document admin.', 400);
     }
 
     const existingCollab = doc.collaborators.find(
@@ -307,6 +358,16 @@ export async function shareDocument(req, res, next) {
     }
 
     await doc.save();
+
+    if (existingCollab) {
+      const { bus } = getServices(req);
+      await notifyRoleUpdated({
+        bus,
+        docId: doc._id.toString(),
+        userId: targetUser._id.toString(),
+        role: req.body.role,
+      });
+    }
 
     const populated = await Document.findById(doc._id)
       .populate('owner', 'name email avatarColor')
@@ -327,8 +388,12 @@ export async function updateCollaboratorRole(req, res, next) {
     }
 
     const callerRole = getDocumentRole(doc, req.user._id);
-    if (!isOwner(callerRole)) {
-      throw new AppError('Only the document owner can update collaborator permissions.', 403);
+    if (!isAdmin(callerRole)) {
+      throw new AppError('Only a document admin can update collaborator permissions.', 403);
+    }
+
+    if (doc.owner.toString() === req.params.userId) {
+      throw new AppError('Cannot change the primary document creator role.', 400);
     }
 
     const collab = doc.collaborators.find((c) => c.user.toString() === req.params.userId);
@@ -339,8 +404,11 @@ export async function updateCollaboratorRole(req, res, next) {
     collab.role = req.body.role;
     await doc.save();
 
-    const io = req.app.get('io');
-    io?.to(`doc:${doc._id.toString()}`).emit('doc:permission-updated', {
+    const docId = doc._id.toString();
+    const { bus } = getServices(req);
+    await notifyRoleUpdated({
+      bus,
+      docId,
       userId: req.params.userId,
       role: req.body.role,
     });
@@ -366,12 +434,12 @@ export async function removeCollaborator(req, res, next) {
     const callerRole = getDocumentRole(doc, req.user._id);
     const isSelfLeave = req.user._id.toString() === req.params.userId;
 
-    if (!isOwner(callerRole) && !isSelfLeave) {
-      throw new AppError('Only the document owner can remove collaborators.', 403);
+    if (!isAdmin(callerRole) && !isSelfLeave) {
+      throw new AppError('Only a document admin can remove collaborators.', 403);
     }
 
     if (doc.owner.toString() === req.params.userId) {
-      throw new AppError('Cannot remove the document owner.', 400);
+      throw new AppError('Cannot remove the document creator.', 400);
     }
 
     const beforeCount = doc.collaborators.length;
@@ -385,9 +453,15 @@ export async function removeCollaborator(req, res, next) {
 
     await doc.save();
 
-    const io = req.app.get('io');
-    io?.to(`doc:${doc._id.toString()}`).emit('doc:access-revoked', {
+    const docId = doc._id.toString();
+    const { bus } = getServices(req);
+    await notifyUserKicked({
+      bus,
+      docId,
       userId: req.params.userId,
+      reason: isSelfLeave
+        ? 'You left this document.'
+        : 'Your access to this document was revoked by the document admin.',
     });
 
     const populated = await Document.findById(doc._id)
@@ -409,8 +483,8 @@ export async function configureInviteLink(req, res, next) {
     }
 
     const callerRole = getDocumentRole(doc, req.user._id);
-    if (!isOwner(callerRole)) {
-      throw new AppError('Only the document owner can manage invite links.', 403);
+    if (!isAdmin(callerRole)) {
+      throw new AppError('Only a document admin can manage invite links.', 403);
     }
 
     const { enabled, role, regenerate } = req.body;
@@ -458,7 +532,7 @@ export async function joinByInviteLink(req, res, next) {
     if (doc.owner.toString() === userId) {
       return res.json({
         documentId: doc._id.toString(),
-        role: 'owner',
+        role: 'admin',
         title: doc.title,
       });
     }

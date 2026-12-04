@@ -10,7 +10,7 @@ export default function ShareModal({ documentData, currentUserId, onClose, onDoc
   const [linkLoading, setLinkLoading] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const isOwner = documentData?.role === 'owner';
+  const isAdmin = documentData?.role === 'admin' || documentData?.role === 'owner';
   const inviteLink = documentData?.inviteLink || { enabled: false, role: 'viewer', token: null };
   const fullInviteUrl = inviteLink.token
     ? `${window.location.origin}/invite/${inviteLink.token}`
@@ -102,7 +102,7 @@ export default function ShareModal({ documentData, currentUserId, onClose, onDoc
 
         <div className="max-h-[75vh] space-y-6 overflow-y-auto p-6">
           {/* Invite by email */}
-          {isOwner && (
+          {isAdmin && (
             <form onSubmit={handleInviteByEmail} className="space-y-2">
               <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
                 Invite by Email
@@ -123,6 +123,7 @@ export default function ShareModal({ documentData, currentUserId, onClose, onDoc
                 >
                   <option value="editor">Editor</option>
                   <option value="viewer">Viewer</option>
+                  <option value="admin">Admin</option>
                 </select>
                 <button
                   type="submit"
@@ -165,7 +166,7 @@ export default function ShareModal({ documentData, currentUserId, onClose, onDoc
                   </div>
                   <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700">
                     <Shield className="h-3 w-3" />
-                    Owner
+                    Admin
                   </span>
                 </div>
               )}
@@ -193,7 +194,7 @@ export default function ShareModal({ documentData, currentUserId, onClose, onDoc
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      {isOwner ? (
+                      {isAdmin ? (
                         <>
                           <select
                             value={c.role}
@@ -201,12 +202,13 @@ export default function ShareModal({ documentData, currentUserId, onClose, onDoc
                             className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 outline-none focus:border-indigo-500"
                           >
                             <option value="editor">Editor</option>
-                            <option value="viewer">Viewer</option>
+                            <option value="viewer">Viewer (Restrict)</option>
+                            <option value="admin">Admin</option>
                           </select>
                           <button
                             type="button"
                             onClick={() => handleRemoveCollaborator(c.user.id)}
-                            title="Remove access"
+                            title="Kick & revoke access"
                             className="rounded-md p-1.5 text-slate-400 transition hover:bg-red-50 hover:text-red-600"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -231,7 +233,7 @@ export default function ShareModal({ documentData, currentUserId, onClose, onDoc
           </div>
 
           {/* Shareable Invite Link */}
-          {isOwner && (
+          {isAdmin && (
             <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">

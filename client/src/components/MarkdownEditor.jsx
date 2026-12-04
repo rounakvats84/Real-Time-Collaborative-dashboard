@@ -29,10 +29,15 @@ export default function MarkdownEditor({
   };
 
   const emitCursor = (target) => {
-    if (!target) return;
+    if (!target) return null;
     const pos = offsetToLineCol(target.value, target.selectionStart);
+    const selection =
+      target.selectionEnd > target.selectionStart
+        ? { start: target.selectionStart, end: target.selectionEnd }
+        : null;
     setLocalCursor(pos);
-    onCursorMove?.(pos);
+    onCursorMove?.(pos, selection);
+    return pos;
   };
 
   const handleKeyDown = (e) => {
@@ -43,7 +48,8 @@ export default function MarkdownEditor({
       const start = el.selectionStart;
       const end = el.selectionEnd;
       const next = `${content.slice(0, start)}  ${content.slice(end)}`;
-      onChange(next);
+      const nextPos = offsetToLineCol(next, start + 2);
+      onChange(next, nextPos);
       requestAnimationFrame(() => {
         el.selectionStart = el.selectionEnd = start + 2;
         emitCursor(el);
@@ -52,11 +58,11 @@ export default function MarkdownEditor({
   };
 
   const activeRemoteCursors = remoteUsers.filter(
-    (u) => u.socketId !== currentSocketId && u.cursor
+    (u) => u.socketId && u.socketId !== currentSocketId && u.cursor
   );
 
   const typingUsers = remoteUsers.filter(
-    (u) => u.socketId !== currentSocketId && u.isTyping
+    (u) => u.socketId && u.socketId !== currentSocketId && u.isTyping
   );
 
   return (
@@ -82,8 +88,10 @@ export default function MarkdownEditor({
             value={content}
             readOnly={readOnly}
             onChange={(e) => {
-              onChange(e.target.value);
-              emitCursor(e.target);
+              const pos = offsetToLineCol(e.target.value, e.target.selectionStart);
+              setLocalCursor(pos);
+              onChange(e.target.value, pos);
+              onCursorMove?.(pos, null);
             }}
             onClick={(e) => emitCursor(e.target)}
             onKeyUp={(e) => emitCursor(e.target)}
@@ -109,24 +117,36 @@ export default function MarkdownEditor({
 
               if (topPx < -24 || topPx > 2000) return null;
 
+              const color = u.avatarColor || '#2563EB';
+              // Place name pill below caret when near the top edge (line 1) so it is never clipped
+              const placeLabelBelow = topPx < 24;
+
               return (
                 <div
                   key={u.socketId}
-                  className="absolute transition-all duration-100"
+                  className="absolute z-10 transition-all duration-75"
                   style={{
                     top: `${topPx}px`,
                     left: `calc(1.25rem + ${leftCh}ch - ${scrollPos.left}px)`,
                   }}
                 >
                   <div
-                    className="h-6 w-0.5 rounded-full"
-                    style={{ backgroundColor: u.avatarColor || '#2563EB' }}
-                  />
+                    className="relative h-6 w-[2px] rounded-full"
+                    style={{ backgroundColor: color }}
+                  >
+                    <div
+                      className="absolute -left-[3px] -top-[3px] h-2 w-2 rounded-full"
+                      style={{ backgroundColor: color }}
+                    />
+                  </div>
                   <div
-                    className=" -mt-7 ml-0.5 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-sm"
-                    style={{ backgroundColor: u.avatarColor || '#2563EB' }}
+                    className={`absolute left-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white shadow-sm ${
+                      placeLabelBelow ? 'top-6' : '-top-4'
+                    }`}
+                    style={{ backgroundColor: color }}
                   >
                     {u.name}
+                    {u.isTyping ? ' ✎' : ''}
                   </div>
                 </div>
               );

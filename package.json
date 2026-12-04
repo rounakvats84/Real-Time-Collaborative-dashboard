@@ -10,9 +10,14 @@
     "dev:client": "npm --prefix client run dev",
     "build": "npm --prefix client run build",
     "start": "npm --prefix server run start",
+    "test:crdt": "npm --prefix server run test:crdt",
+    "test:v2": "npm --prefix server run test:v2",
+    "test:load": "node scripts/load-test.js --spawn",
     "check": "npm --prefix server run check && npm --prefix client run build"
   },
   "devDependencies": {
-    "concurrently": "^9.1.0"
+    "concurrently": "^9.1.0",
+    "socket.io-client": "^4.8.4",
+    "yjs": "^13.6.33"
   }
 }

@@ -7,19 +7,27 @@
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js",
+    "test:crdt": "node tests/crdtConcurrency.test.js",
+    "test:v2": "node tests/v2Integration.test.js",
     "check": "node -e \"import('fs').then(async fs => { const path = await import('path'); const cp = await import('child_process'); function walk(d) { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) walk(p); else if (p.endsWith('.js')) cp.execFileSync(process.execPath, ['--check', p], { stdio: 'inherit' }); } } walk('src'); console.log('All server JS files passed syntax check.'); })\""
   },
   "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
+    "ioredis": "^6.1.1",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.9.5",
     "morgan": "^1.10.0",
     "socket.io": "^4.8.1",
+    "yjs": "^13.6.33",
     "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.4"
   }
 }

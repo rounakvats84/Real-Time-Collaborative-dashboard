@@ -8,6 +8,7 @@ import {
   Sparkles,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import Navbar from '../components/Navbar';
@@ -16,6 +17,7 @@ import { MARKDOWN_GUIDE_TEMPLATE } from '../utils/markdown';
 import { formatRelativeTime } from '../utils/time';
 
 const ROLE_STYLES = {
+  admin: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   owner: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   editor: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   viewer: 'bg-slate-100 text-slate-700 border-slate-200',
@@ -28,6 +30,11 @@ export default function DashboardPage() {
   const [creating, setCreating] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('all'); // 'all' | 'owned' | 'shared'
+
+  // Create Document Name Prompt Modal
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newDocTitle, setNewDocTitle] = useState('');
+  const [newDocTemplate, setNewDocTemplate] = useState(false);
 
   const fetchDocuments = useCallback(async () => {
     setLoading(true);
@@ -48,14 +55,28 @@ export default function DashboardPage() {
     return () => clearTimeout(timer);
   }, [fetchDocuments]);
 
-  const handleCreate = async (withTemplate = false) => {
+  const openCreateModal = (withTemplate = false) => {
+    setNewDocTemplate(withTemplate);
+    setNewDocTitle(withTemplate ? 'Welcome Guide' : '');
+    setShowCreateModal(true);
+  };
+
+  const handleConfirmCreate = async (e) => {
+    e.preventDefault();
+    const trimmedTitle = newDocTitle.trim();
+    if (!trimmedTitle) {
+      toast.error('Please enter a document name.');
+      return;
+    }
+
     setCreating(true);
     try {
-      const data = await documentsApi.create(
-        withTemplate
-          ? { title: 'Welcome Guide', content: MARKDOWN_GUIDE_TEMPLATE }
-          : { title: 'Untitled Document', content: '' }
-      );
+      const data = await documentsApi.create({
+        title: trimmedTitle,
+        content: newDocTemplate ? MARKDOWN_GUIDE_TEMPLATE : '',
+      });
+      setShowCreateModal(false);
+      setNewDocTitle('');
       navigate(`/documents/${data.document.id}`);
     } catch (err) {
       toast.error(getErrorMessage(err, 'Could not create document'));
@@ -96,7 +117,7 @@ export default function DashboardPage() {
             <button
               type="button"
               disabled={creating}
-              onClick={() => handleCreate(true)}
+              onClick={() => openCreateModal(true)}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:opacity-60"
             >
               <Sparkles className="h-4 w-4 text-indigo-600" />
@@ -106,7 +127,7 @@ export default function DashboardPage() {
             <button
               type="button"
               disabled={creating}
-              onClick={() => handleCreate(false)}
+              onClick={() => openCreateModal(false)}
               className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-60"
             >
               {creating ? (
@@ -175,11 +196,11 @@ export default function DashboardPage() {
               {!search && (
                 <button
                   type="button"
-                  onClick={() => handleCreate(true)}
+                  onClick={() => openCreateModal(false)}
                   className="mt-5 inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
                 >
-                  <Sparkles className="h-4 w-4" />
-                  <span>Start with Template</span>
+                  <FilePlus2 className="h-4 w-4" />
+                  <span>Create Document</span>
                 </button>
               )}
             </div>
@@ -230,11 +251,11 @@ export default function DashboardPage() {
                       <span>Updated {formatRelativeTime(doc.updatedAt)}</span>
                     </div>
 
-                    {doc.role === 'owner' && (
+                    {(doc.role === 'admin' || doc.role === 'owner') && (
                       <button
                         type="button"
                         onClick={(e) => handleDelete(e, doc)}
-                        title="Delete document"
+                        title="Delete document (Admin only)"
                         className="rounded-lg p-1.5 text-slate-400 opacity-0 transition hover:bg-red-50 hover:text-red-600 group-hover:opacity-100"
                       >
                         <Trash2 className="h-4 w-4" />
@@ -247,6 +268,92 @@ export default function DashboardPage() {
           )}
         </div>
       </main>
+
+      {/* Create New Document Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+                  {newDocTemplate ? (
+                    <Sparkles className="h-5 w-5" />
+                  ) : (
+                    <FilePlus2 className="h-5 w-5" />
+                  )}
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">Create New Document</h2>
+                  <p className="text-xs text-slate-500">
+                    Give your document a name before opening the editor.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmCreate} className="space-y-4 p-6">
+              <div>
+                <label
+                  htmlFor="new-doc-title"
+                  className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-600"
+                >
+                  Document Name
+                </label>
+                <input
+                  id="new-doc-title"
+                  type="text"
+                  autoFocus
+                  required
+                  maxLength={160}
+                  value={newDocTitle}
+                  onChange={(e) => setNewDocTitle(e.target.value)}
+                  placeholder="e.g. System Architecture Spec"
+                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={newDocTemplate}
+                  onChange={(e) => setNewDocTemplate(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>Start with Markdown starter template</span>
+              </label>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creating || !newDocTitle.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-60"
+                >
+                  {creating ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <FilePlus2 className="h-3.5 w-3.5" />
+                  )}
+                  <span>{creating ? 'Creating...' : 'Create Document'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
